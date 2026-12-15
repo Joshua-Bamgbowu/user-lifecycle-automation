@@ -1,0 +1,4 @@
+action,username,first_name,last_name,department
+create,jsmith,John,Smith,Finance
+create,mgarcia,Maria,Garcia,HR
+disable,tlee,Tom,Lee,IT

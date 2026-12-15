@@ -2,10 +2,15 @@ import argparse
 import csv
 import json
 import logging
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 DIRECTORY_FILE = Path("data/mock_entra.json")
 DOMAIN = "lab.example.com"
+USERNAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+ON_LINUX = sys.platform.startswith("linux")
 
 parser = argparse.ArgumentParser(description="User lifecycle automation tool")
 parser.add_argument("--apply", action="store_true", help="Make real changes (default is dry run)")
@@ -18,6 +23,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
 )
 
+
+# ---------- Mock Entra ID directory ----------
 
 def load_directory():
     if DIRECTORY_FILE.exists():
@@ -36,9 +43,10 @@ def find_user(directory, upn):
     return None
 
 
-def create_user(directory, row, upn):
+def entra_create(directory, row, username):
+    upn = f"{username}@{DOMAIN}"
     if find_user(directory, upn):
-        return f"SKIP create {upn}: already exists"
+        return f"SKIP Entra create {upn}: already exists"
     directory["users"].append({
         "userPrincipalName": upn,
         "displayName": f"{row['first_name']} {row['last_name']}",
@@ -46,34 +54,70 @@ def create_user(directory, row, upn):
         "accountEnabled": True,
         "assignedLicenses": ["M365_E3"],
     })
-    return f"Created {upn} with M365_E3 license"
+    return f"Entra: created {upn} with M365_E3 license"
 
 
-def disable_user(directory, row, upn):
+def entra_disable(directory, row, username):
+    upn = f"{username}@{DOMAIN}"
     user = find_user(directory, upn)
     if not user:
-        return f"SKIP disable {upn}: user not found"
+        return f"SKIP Entra disable {upn}: user not found"
     user["accountEnabled"] = False
     user["assignedLicenses"] = []
-    return f"Disabled {upn} and removed licenses"
+    return f"Entra: disabled {upn} and removed licenses"
 
 
-ACTIONS = {"create": create_user, "disable": disable_user}
+# ---------- Linux accounts ----------
+
+def run(command):
+    result = subprocess.run(command, capture_output=True, text=True)
+    return result.returncode == 0, result.stderr.strip()
+
+
+def linux_user_exists(username):
+    ok, _ = run(["id", username])
+    return ok
+
+
+def linux_create(directory, row, username):
+    if linux_user_exists(username):
+        return f"SKIP Linux create {username}: already exists"
+    full_name = f"{row['first_name']} {row['last_name']}"
+    ok, error = run(["sudo", "useradd", "-m", "-c", full_name, username])
+    return f"Linux: created {username}" if ok else f"ERROR Linux create {username}: {error}"
+
+
+def linux_lock(directory, row, username):
+    if not linux_user_exists(username):
+        return f"SKIP Linux disable {username}: user not found"
+    ok, error = run(["sudo", "usermod", "-L", username])
+    return f"Linux: locked {username}" if ok else f"ERROR Linux lock {username}: {error}"
+
+
+TARGETS = [("Entra", {"create": entra_create, "disable": entra_disable})]
+if ON_LINUX:
+    TARGETS.append(("Linux", {"create": linux_create, "disable": linux_lock}))
 
 directory = load_directory()
 
 with open("data/sample_users.csv") as file:
     for row in csv.DictReader(file):
-        upn = f"{row['username']}@{DOMAIN}"
-        action = ACTIONS.get(row["action"])
-        if action is None:
-            message = f"ERROR unknown action '{row['action']}' for {upn}"
-        elif DRY_RUN:
-            message = f"[DRY RUN] WOULD {row['action']} {upn} ({row['department']})"
+        username = row["username"].strip().lower()
+        action = row["action"].strip().lower()
+        messages = []
+        if not USERNAME_PATTERN.match(username):
+            messages.append(f"ERROR invalid username '{row['username']}': skipped")
+        elif action not in ("create", "disable"):
+            messages.append(f"ERROR unknown action '{action}' for {username}: skipped")
         else:
-            message = action(directory, row, upn)
-        print(message)
-        logging.info(message)
+            for name, actions in TARGETS:
+                if DRY_RUN:
+                    messages.append(f"[DRY RUN] WOULD {action} {username} in {name} ({row['department']})")
+                else:
+                    messages.append(actions[action](directory, row, username))
+        for message in messages:
+            print(message)
+            logging.info(message)
 
 if not DRY_RUN:
     save_directory(directory)
